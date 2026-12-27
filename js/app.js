@@ -32,6 +32,7 @@ const INITIAL_STORE = {
   hiddenViralIds: [],
   blockedAuthors: [],
   stories: [],
+  highlights: [],
   posts: []
 };
 
@@ -49,6 +50,14 @@ const storyViewerState = {
   currentIndex: 0,
   elapsedMs: 0,
   paused: false,
+  rafId: null,
+  lastTick: 0
+};
+
+const highlightViewerState = {
+  isOpen: false,
+  currentIndex: 0,
+  elapsedMs: 0,
   rafId: null,
   lastTick: 0
 };
@@ -82,6 +91,7 @@ function loadStore() {
     if (!Array.isArray(parsed.hiddenViralIds)) parsed.hiddenViralIds = [];
     if (!Array.isArray(parsed.blockedAuthors)) parsed.blockedAuthors = [];
     if (!Array.isArray(parsed.stories)) parsed.stories = [];
+    if (!Array.isArray(parsed.highlights)) parsed.highlights = [];
     if (!Array.isArray(parsed.posts)) parsed.posts = [];
     return parsed;
   } catch (e) {
@@ -281,6 +291,7 @@ function handleResendCode() {
 
 function logoutToAuth() {
   closeStoryViewer();
+  closeHighlightViewer();
   CentralVideoController.pauseAllVideos();
   store.isAuthenticated = false;
   saveStore();
@@ -365,6 +376,7 @@ function go(n) {
   }
 
   closeStoryViewer();
+  closeHighlightViewer();
   closeViralDecisionsSheet();
 
   const createScreen = document.getElementById('screen-create');
@@ -400,6 +412,7 @@ function go(n) {
 
 function openCreateFromNavPlus(initialMode = 'POST') {
   closeStoryViewer();
+  closeHighlightViewer();
   if (activeScreen !== 'create') {
     previousScreen = activeScreen;
   }
@@ -1130,7 +1143,7 @@ async function publishContent() {
 }
 
 // ----------------------------------------------------------------------------
-// PERFIL + EDITAR PERFIL + COMPARTILHAR
+// PERFIL + DESTAQUES FIXOS + EDITAR PERFIL + COMPARTILHAR
 // ----------------------------------------------------------------------------
 function setProfileTab(tab) {
   profileTab = tab;
@@ -1193,6 +1206,7 @@ function renderProfile() {
   }
 
   applyAdaptiveBottomNav(activeScreen, false);
+  renderHighlightsRow();
 
   const postsCountEl = document.getElementById('stat-posts-count');
   const followersCountEl = document.getElementById('stat-followers-count');
@@ -1209,14 +1223,6 @@ function renderProfile() {
     if (store.posts.length === 0) {
       area.innerHTML = `
         <div class="flex-1 flex flex-col items-center justify-center px-6 py-12 text-center">
-          <div class="mb-3 text-[#71717A]" aria-hidden="true">
-            <svg width="46" height="36" viewBox="0 0 48 36" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-              <circle cx="19" cy="11" r="6"></circle>
-              <path d="M6 31c0-6.8 5.8-11 13-11s13 4.2 13 11"></path>
-              <path d="M29 6.2a6 6 0 0 1 0 9.6"></path>
-              <path d="M35 20.5c4.2 1.3 7 4.6 7 10.5"></path>
-            </svg>
-          </div>
           <p class="text-[11px] text-[#6B7280] font-normal tracking-normal whitespace-nowrap mb-4">Compartilhe cada momento com o Koneat</p>
           <button
             type="button"
@@ -1264,6 +1270,257 @@ function renderProfile() {
   } else {
     area.innerHTML = `<div class="flex-1 flex items-center justify-center py-16 text-sm text-[#8E8E93]">Nenhuma marcação ainda.</div>`;
   }
+}
+
+function renderHighlightsRow() {
+  const row = document.getElementById('highlights-row');
+  if (!row) return;
+
+  const list = Array.isArray(store.highlights) ? store.highlights : [];
+  const addBtnHTML = `
+    <button type="button" class="highlight-item" onclick="triggerHighlightPicker()" aria-label="Adicionar destaque">
+      <div class="highlight-circle">
+        <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="#6B7280" stroke-width="1.8" stroke-linecap="round">
+          <line x1="12" y1="5" x2="12" y2="19"></line>
+          <line x1="5" y1="12" x2="19" y2="12"></line>
+        </svg>
+      </div>
+      <span class="highlight-label">Novo</span>
+    </button>
+  `;
+
+  const itemsHTML = list.map((h, idx) => {
+    const dbAttr = h.dbVideoId ? `data-db-id="${h.dbVideoId}"` : '';
+    const inner = h.mediaType === 'video'
+      ? `<video src="${h.mediaUrl || ''}" ${dbAttr} class="w-full h-full object-cover rounded-full" muted playsinline></video>`
+      : `<img src="${h.mediaUrl || ''}" ${dbAttr} class="w-full h-full object-cover rounded-full" alt="Destaque" />`;
+    return `
+      <button type="button" class="highlight-item" onclick="openHighlightViewer(${idx})" aria-label="Abrir destaque ${idx + 1}">
+        <div class="highlight-circle is-filled">${inner}</div>
+        <span class="highlight-label">${escapeHTML(h.label || 'Destaque')}</span>
+      </button>
+    `;
+  }).join('');
+
+  const placeholdersCount = Math.max(0, 2 - list.length);
+  const placeholdersHTML = Array.from({ length: placeholdersCount }, () => `
+    <div class="highlight-item" aria-hidden="true">
+      <div class="highlight-circle is-placeholder"></div>
+    </div>
+  `).join('');
+
+  row.innerHTML = addBtnHTML + itemsHTML + placeholdersHTML;
+  hydrateIndexedDBMedia();
+}
+
+function triggerHighlightPicker() {
+  const input = document.getElementById('highlight-file-input');
+  if (!input) return;
+  input.value = '';
+  input.click();
+}
+
+async function handleHighlightFileSelect(e) {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+
+  const isVideo = file.type.startsWith('video/');
+  const isImage = file.type.startsWith('image/');
+  if (!isVideo && !isImage) {
+    openToast('Selecione uma imagem ou vídeo válido.');
+    return;
+  }
+  if (isVideo && file.size > MAX_VIDEO) {
+    openToast('Vídeo excede o limite máximo de 50MB!');
+    e.target.value = '';
+    return;
+  }
+
+  try {
+    const dbId = 'highlight-' + Date.now();
+    const blobUrl = await saveMediaBlobToDB(dbId, file);
+    if (!Array.isArray(store.highlights)) store.highlights = [];
+    store.highlights.push({
+      id: 'hl-' + Date.now(),
+      label: 'Destaque',
+      mediaType: isVideo ? 'video' : 'image',
+      mediaUrl: blobUrl,
+      dbVideoId: dbId,
+      liked: false,
+      createdAt: Date.now()
+    });
+    saveStore();
+    renderHighlightsRow();
+    openToast('Destaque adicionado ao perfil!');
+  } catch (err) {
+    openToast('Erro ao salvar destaque.');
+  }
+}
+
+function buildHighlightProgressSegments(total, activeIdx) {
+  const wrap = document.getElementById('highlight-progress-segments');
+  if (!wrap) return;
+  wrap.innerHTML = Array.from({ length: Math.max(1, total) }, (_, idx) => {
+    const initialWidth = idx < activeIdx ? '100%' : '0%';
+    return `
+      <div class="story-progress-track">
+        <div id="highlight-seg-${idx}" class="story-progress-fill" style="width: ${initialWidth};"></div>
+      </div>
+    `;
+  }).join('');
+}
+
+function stopHighlightTimer() {
+  if (highlightViewerState.rafId) {
+    cancelAnimationFrame(highlightViewerState.rafId);
+    highlightViewerState.rafId = null;
+  }
+}
+
+function startHighlightTimer() {
+  stopHighlightTimer();
+  highlightViewerState.lastTick = performance.now();
+  const step = (now) => {
+    if (!highlightViewerState.isOpen) return;
+    highlightViewerState.elapsedMs += (now - highlightViewerState.lastTick);
+    const pct = Math.min(100, (highlightViewerState.elapsedMs / STORY_DURATION_MS) * 100);
+    const fillEl = document.getElementById(`highlight-seg-${highlightViewerState.currentIndex}`);
+    if (fillEl) fillEl.style.width = `${pct}%`;
+    if (highlightViewerState.elapsedMs >= STORY_DURATION_MS) {
+      nextHighlightSlide();
+      return;
+    }
+    highlightViewerState.lastTick = now;
+    highlightViewerState.rafId = requestAnimationFrame(step);
+  };
+  highlightViewerState.rafId = requestAnimationFrame(step);
+}
+
+function syncHighlightLikeIcon(hl) {
+  const icon = document.getElementById('highlight-like-icon');
+  if (!icon) return;
+  const liked = Boolean(hl?.liked);
+  icon.setAttribute('fill', liked ? '#EF4444' : 'none');
+  icon.setAttribute('stroke', liked ? '#EF4444' : '#ffffff');
+}
+
+async function openHighlightViewer(index = 0) {
+  if (!Array.isArray(store.highlights) || store.highlights.length === 0) return;
+  CentralVideoController.pauseAllVideos();
+  closeStoryViewer();
+
+  highlightViewerState.isOpen = true;
+  highlightViewerState.currentIndex = Math.max(0, Math.min(index, store.highlights.length - 1));
+  highlightViewerState.elapsedMs = 0;
+
+  document.getElementById('highlight-viewer')?.classList.remove('hidden');
+  await renderActiveHighlightSlide();
+  startHighlightTimer();
+}
+
+async function renderActiveHighlightSlide() {
+  const hl = store.highlights[highlightViewerState.currentIndex];
+  if (!hl) {
+    closeHighlightViewer();
+    return;
+  }
+
+  highlightViewerState.elapsedMs = 0;
+  buildHighlightProgressSegments(store.highlights.length, highlightViewerState.currentIndex);
+
+  const imgEl = document.getElementById('highlight-view-img');
+  const vidEl = document.getElementById('highlight-view-video');
+  let mediaSrc = hl.mediaUrl || '';
+  if (hl.dbVideoId) {
+    const dbUrl = await getMediaUrlFromDB(hl.dbVideoId);
+    if (dbUrl) mediaSrc = dbUrl;
+  }
+
+  if (vidEl) {
+    vidEl.pause();
+    vidEl.removeAttribute('src');
+    vidEl.load();
+  }
+
+  if (hl.mediaType === 'video' && mediaSrc) {
+    imgEl?.classList.add('hidden');
+    if (vidEl) {
+      vidEl.src = mediaSrc;
+      vidEl.muted = CentralVideoController.muted;
+      vidEl.classList.remove('hidden');
+      vidEl.play().catch(() => {});
+    }
+  } else {
+    vidEl?.classList.add('hidden');
+    if (imgEl) {
+      imgEl.src = mediaSrc;
+      imgEl.classList.remove('hidden');
+    }
+  }
+
+  syncHighlightLikeIcon(hl);
+}
+
+function nextHighlightSlide() {
+  if (!highlightViewerState.isOpen) return;
+  if (highlightViewerState.currentIndex + 1 >= store.highlights.length) {
+    closeHighlightViewer();
+    return;
+  }
+  highlightViewerState.currentIndex += 1;
+  renderActiveHighlightSlide().then(() => startHighlightTimer());
+}
+
+function prevHighlightSlide() {
+  if (!highlightViewerState.isOpen) return;
+  if (highlightViewerState.currentIndex > 0) {
+    highlightViewerState.currentIndex -= 1;
+    renderActiveHighlightSlide().then(() => startHighlightTimer());
+  } else {
+    highlightViewerState.elapsedMs = 0;
+    const fillEl = document.getElementById('highlight-seg-0');
+    if (fillEl) fillEl.style.width = '0%';
+    startHighlightTimer();
+  }
+}
+
+function closeHighlightViewer() {
+  stopHighlightTimer();
+  highlightViewerState.isOpen = false;
+  const vidEl = document.getElementById('highlight-view-video');
+  if (vidEl) {
+    vidEl.pause();
+    vidEl.removeAttribute('src');
+    vidEl.load();
+  }
+  document.getElementById('highlight-viewer')?.classList.add('hidden');
+}
+
+function deleteCurrentHighlight() {
+  if (!Array.isArray(store.highlights) || store.highlights.length === 0) {
+    closeHighlightViewer();
+    return;
+  }
+  store.highlights.splice(highlightViewerState.currentIndex, 1);
+  saveStore();
+  renderHighlightsRow();
+  openToast('Destaque excluído');
+  if (store.highlights.length === 0) {
+    closeHighlightViewer();
+  } else {
+    if (highlightViewerState.currentIndex >= store.highlights.length) {
+      highlightViewerState.currentIndex = store.highlights.length - 1;
+    }
+    renderActiveHighlightSlide().then(() => startHighlightTimer());
+  }
+}
+
+function toggleHighlightLike() {
+  const hl = store.highlights[highlightViewerState.currentIndex];
+  if (!hl) return;
+  hl.liked = !hl.liked;
+  saveStore();
+  syncHighlightLikeIcon(hl);
 }
 
 function triggerAvatarUpload() {
@@ -1559,6 +1816,15 @@ function submitComment(e) {
 // ----------------------------------------------------------------------------
 // STORY VIEWER (TELA CHEIA ESCURA)
 // ----------------------------------------------------------------------------
+function placeStoryCaretAtStart(input) {
+  if (!input || input.value) return;
+  requestAnimationFrame(() => {
+    try {
+      input.setSelectionRange(0, 0);
+    } catch (e) {}
+  });
+}
+
 function renderStoryViewerHeaderAvatar() {
   const imgEl = document.getElementById('story-header-avatar-img');
   const svgEl = document.getElementById('story-header-avatar-svg');
@@ -1673,6 +1939,7 @@ function resumeStoryProgress() {
 
 async function openStoryViewer(index = 0, opts = {}) {
   CentralVideoController.pauseAllVideos();
+  closeHighlightViewer();
 
   const isPlaceholder = Boolean(opts.placeholder) || store.stories.length === 0;
   storyViewerState.isPlaceholder = isPlaceholder;
